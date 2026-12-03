@@ -63,6 +63,7 @@ honest: weights, contents and recipe requirements stay correct after a merge, a 
 | Add Stackable Behaviour | On | Stacking for the items listed in `config.json`. Takes full effect after a restart |
 | Set to max condition | Off | Merged stacks are pinned to 100% condition instead of the higher of the two items |
 | Max Weight Food Stackable | Yes | Only whole portions of food, ingredients and gunpowder stack. **No** turns that stacking off |
+| Keep carcass pieces apart | No | **No** repairs a stack after the meat has joined it. **Yes** keeps every piece out of the stacks until the carcass is done, at the cost of a few grid slots for a few seconds |
 | Debug Logging | No | Writes every merge, split and correction to `MelonLoader/Latest.log` |
 
 ## Configuration
@@ -94,11 +95,14 @@ GEAR_SomeLiquid
 
 - Under `#非液体` the item gets ordinary stacking: whole units merge and the better of the two conditions is kept.
 - Under `#液体/重量可变` it gets whole-portion stacking, for liquids and for anything whose weight per unit can
-  change. Only a full unit joins a stack, and a recipe can take part of one without spoiling the rest.
+  change. Only a full unit joins a stack, and a recipe can take part of one without spoiling the rest. Whole units
+  of one item are also joined back into a single stack, which is how a pile of portions becomes one pile.
+- A portion heavier than one unit - a carcass can hand out 1.5 kg of meat in a single item - is turned into whole
+  units plus a leftover, so 1.5 kg becomes 1.0 kg and 0.5 kg instead of one item claiming to be two units.
 - A line starting with `#` is a note and a blank line is ignored, so the file can be kept commented. Names have to
   match the game's spelling exactly, including case.
 - The file is only read, never written: deleting a line takes the item out again on the next start.
 
 ## Version
 
-1.3.12 — see [ChangeLog.md](ChangeLog.md).
+1.4.8 — see [ChangeLog.md](ChangeLog.md).

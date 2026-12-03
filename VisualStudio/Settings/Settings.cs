@@ -34,6 +34,17 @@ namespace StackManager
 		/// </summary>
 		internal bool FoodStackable => MaxWeightFoodStackable != 0;
 
+		[Name("Keep carcass pieces apart")]
+		[Description("No: the meat of a carcass may join a stack while it is being handed out, and the mod repairs the damage afterwards. Yes: the meat is kept out of every stack until the carcass has been emptied, so no repair is ever needed. Yes costs a moment of extra grid slots while the pieces wait to be joined")]
+		[Choice("No", "Yes")]
+		public int KeepAwardPiecesApart = 0;
+
+		/// <summary>
+		/// Readable form of <see cref="KeepAwardPiecesApart"/>. Any non zero value counts as Yes, so an edited
+		/// settings file can never land on a value that quietly changes which of the two methods runs.
+		/// </summary>
+		internal bool AwardPiecesApart => KeepAwardPiecesApart != 0;
+
 		// This is used to load the settings
 		internal static void OnLoad()
 		{

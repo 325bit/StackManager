@@ -7,8 +7,9 @@ namespace StackManager.Patches
 		panel reads that same total, and the crafting system turns it back into whole units - so a merge that is not
 		strictly identical is refused here.
 
-		Only components this mod created are checked. Gear the game already ships as stackable keeps whatever rules the
-		game gave it, which keeps this from changing vanilla behaviour.
+		Only stacks this mod is responsible for are checked: one it created, one the config claims back, or any
+		food it made stackable. Gear the game already ships as stackable keeps whatever rules the game gave it,
+		which keeps this from changing vanilla behaviour.
 	*/
 	[HarmonyPatch(typeof(StackableItem), nameof(StackableItem.CanStackItems))]
 	public class StackableItem_CanStackItems
@@ -22,7 +23,7 @@ namespace StackManager.Patches
 			if (gearStack == null || gearToAdd == null) return;
 
 			StackableItem? stack = gearStack.m_StackableItem;
-			if (stack == null || !AddedStackables.Contains(stack)) return;
+			if (stack == null || !FoodStackingRules.IsOwnStack(gearStack)) return;
 
 			if (FoodStackingRules.AreInterchangeable(gearToAdd, gearStack)) return;
 

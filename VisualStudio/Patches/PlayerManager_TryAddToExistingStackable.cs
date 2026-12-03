@@ -82,6 +82,11 @@ namespace StackManager.Patches
 				DebugLog.Write($"Stack content: merged amount not added, {e.Message}");
 			}
 
+			// Recorded here because the caller writes into the returned item as soon as this returns: the carcass
+			// award pours a leftover's share over the calories of whatever it got back, which is this stack whenever
+			// the merge went through. The count at this moment is the only thing that tells that write apart later.
+			StackContentSync.NoteMerged(__3);
+
 			StackContentSync.EnsureSynced(__3, "inventory merge");
 
 			// A stack that was a part of a unit when it took these units in can only describe them by lowering its

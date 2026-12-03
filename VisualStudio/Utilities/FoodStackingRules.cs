@@ -67,6 +67,27 @@ namespace StackManager.Utilities
 		}
 
 		/// <summary>
+		/// True when this stack is one this mod keeps in step, whether or not the component came from this session.
+		/// </summary>
+		/// <remarks>
+		/// The registry only holds components this session created. A food stack read back from a save is rebuilt by
+		/// the game from the prefab and never passes through it, so every rule that asked the registry alone skipped
+		/// exactly the stacks that most needed a repair. Food is recognised by what it holds instead, which is the
+		/// part a save keeps; a powder or a liquid is named in the config and claimed back while loading.
+		/// </remarks>
+		public static bool IsOwnStack(GearItem? gi)
+		{
+			if (gi == null) return false;
+
+			StackableItem? stack = gi.m_StackableItem;
+			if (stack == null) return false;
+			if (AddedStackables.Contains(stack)) return true;
+			if (IsManagedItem(gi)) return true;
+
+			return IsEnabled && gi.m_FoodItem != null;
+		}
+
+		/// <summary>
 		/// True when this item must not take part in a stack merge.
 		/// </summary>
 		public static bool KeepsOutOfStack(GearItem? gi)
@@ -76,10 +97,21 @@ namespace StackManager.Utilities
 
 			StackableItem? stack = gi.m_StackableItem;
 
-			// Items without a component cannot be merged by the vanilla entry points anyway, and a component this mod
-			// did not create follows whatever rules its owner set up
-			if (stack == null) return false;
-			if (!AddedStackables.Contains(stack)) return false;
+			// A component this mod did not create follows whatever rules its owner set up. An item carrying no
+			// component is still judged: the game only needs the stack it joins to carry one, so "it cannot be
+			// merged anyway" was never true - a part without a component merging into a stack of full ones is how
+			// four units ended up sharing the calories of one.
+			if (stack != null && !IsOwnStack(gi)) return false;
+
+			// A portion that has just been created has not been handed its amount yet: a carcass writes the yield a
+			// few milliseconds later, and until then the item looks like a complete unit. Letting it merge first is
+			// how a pile of two whole units had its own calories replaced by that single yield.
+			if (StackContentSync.IsFresh(gi))
+			{
+				DebugLog.Write($"FoodStack: {Describe(gi)} was just created, keeping it out of the stack");
+
+				return true;
+			}
 
 			if (!IsPartialUnit(gi)) return false;
 
@@ -105,9 +137,21 @@ namespace StackManager.Utilities
 
 			StackableItem? stack = gi.m_StackableItem;
 
-			// A component this mod did not create follows whatever rules its owner set up
-			if (stack == null) return false;
-			if (!AddedStackables.Contains(stack)) return false;
+			// A component this mod did not create follows whatever rules its owner set up. An item carrying no
+			// component is still judged, for the same reason as in KeepsOutOfStack: a part is stripped of its
+			// component on purpose (see StripFromPartialUnit), and the game will then happily raise the count of that
+			// part while leaving its calories where they were - which is how a freshly harvested portion's whole yield
+			// vanished into a 0.33 kg leftover that had been waiting in the bag.
+			if (stack != null && !IsOwnStack(gi)) return false;
+
+			// The other side of the same window: a portion that is still waiting for its yield must not take units
+			// in either, or the yield it is handed is written over a pile that already grew
+			if (StackContentSync.IsFresh(gi))
+			{
+				DebugLog.Write($"FoodStack: {Describe(gi)} was just created, keeping other units out of it");
+
+				return true;
+			}
 
 			if (!IsPartialUnit(gi)) return false;
 

@@ -100,6 +100,35 @@ namespace StackManager.Utilities
 
 		private static readonly HashSet<string> s_Reported = new();
 
+		/// <summary>A stack that just took a merge in, and the unit count it had afterwards</summary>
+		private sealed class MergeNote
+		{
+			public GearItem? Gear;
+			public float Time;
+			public int Units;
+		}
+
+		/// <summary>
+		/// Stacks the game merged into, keyed by instance id, until the amount on them is read again.
+		/// </summary>
+		/// <remarks>
+		/// A merge raises the unit count and leaves the amount alone, so a stack that took a whole unit in is
+		/// indistinguishable from one that did not. The carcass award then writes the leftover's share into the calories
+		/// of whatever the merge returned - the stack itself - which no other writer does. Recording the count at the
+		/// moment of the merge is what tells the two states apart afterwards.
+		/// </remarks>
+		private static readonly Dictionary<int, MergeNote> s_MergeNotes = new();
+
+		/// <summary>
+		/// How long a merge stays recorded. The award writes the part's share about a millisecond after the merge, so
+		/// one sweep is enough; the margin only covers the sweep landing late. Kept short on purpose: a note that
+		/// outlived it would let a later bite out of the stack look like that same write.
+		/// </summary>
+		private const float MergeNoteSeconds = 1f;
+
+		/// <summary>Set only while the notes of one award are being settled, so no other look can spend them</summary>
+		private static bool s_SettlingMerges;
+
 		/// <summary>
 		/// Gear items that left the inventory and have to be looked at on the next tick.
 		/// </summary>
@@ -240,6 +269,9 @@ namespace StackManager.Utilities
 		/// keeps the shared amount, so a single unit ends up holding the amount of all of them. Nothing else in this
 		/// class repairs that, because a stack of one is a legitimate state (it is what a partly used unit looks like),
 		/// so the only way to tell a copy apart from a part is that a copy claims more than one unit can hold.
+		/// Food is the exception, and it is cut back only while it claims several units: it states the amount of one
+		/// unit, so a copy carries that amount and never the total of the stack it came from, and a single piece that
+		/// is heavier than a unit is a real portion - that one belongs to the split in <see cref="Normalize"/>.
 		/// </remarks>
 		public static void Clamp(GearItem? gi, string reason)
 		{
@@ -248,7 +280,7 @@ namespace StackManager.Utilities
 
 			StackableItem? stack = gi.m_StackableItem;
 			if (stack == null) return;
-			if (!AddedStackables.Contains(stack)) return;
+			if (!FoodStackingRules.IsOwnStack(gi)) return;
 
 			ContentKind kind = ReadContent(gi, out float content);
 			if (kind == ContentKind.None) return;
@@ -283,6 +315,12 @@ namespace StackManager.Utilities
 
 			// Allowance is one unit's worth times this fraction, not a fraction of the whole total, see ClampTolerance
 			if (content <= expected + baseline.UnitContent * ClampTolerance) return;
+
+			// A single food unit holding more than one unit's worth is not a copy of a stack: food keeps the amount of
+			// one unit, so a copy inherits that amount and never the total of the stack it came from. What this shape
+			// is instead is a portion heavier than a unit, which is exactly what a carcass hands out - and cutting it
+			// back here deletes the difference. The split in Normalize turns it into whole units plus a part.
+			if (kind == ContentKind.Food && units < 2) return;
 
 			string name = CommonUtilities.NormalizeName(gi.name) ?? gi.name ?? string.Empty;
 
@@ -563,6 +601,35 @@ namespace StackManager.Utilities
 		}
 
 		/// <summary>
+		/// Takes the stackable component off a single unit that is not a complete unit.
+		/// </summary>
+		/// <remarks>
+		/// The component is what lets a part be poured into a pile as one whole unit - a merge moves the count and
+		/// nothing else, so a 0.63 kg piece hands over a kilo that was never there - and what lets a pile take a part
+		/// in and spread the amount it is missing over every unit that joins. It is only meant for complete units, but
+		/// the one place that decides this runs in <c>GearItem.Awake</c>, where every food item still holds the
+		/// prefab's own value: a carcass remainder and every piece this class splits off therefore arrive carrying it.
+		/// The load path has always removed it from a part, see <c>GearItem_Deserialize</c>; doing the same once the
+		/// item has settled is what turns the rule into a property of the item instead of a check that every merge,
+		/// every consolidation and every sort has to remember.
+		/// </remarks>
+		internal static void StripPartComponent(GearItem? gi, StackableItem? stack)
+		{
+			if (gi == null || stack == null) return;
+			if (!AddedStackables.Contains(stack)) return;
+
+			AddedStackables.TryUnregister(stack);
+			Forget(stack);
+
+			gi.m_StackableItem = null;
+			UnityEngine.Object.Destroy(stack);
+
+			string name = CommonUtilities.NormalizeName(gi.name) ?? gi.name ?? string.Empty;
+
+			DebugLog.Write($"Unstackable {name}: it is a part, so it keeps the game's own behaviour");
+		}
+
+		/// <summary>
 		/// Brings one stack back in step, acting on a change that has just been made.
 		/// </summary>
 		public static void EnsureSynced(GearItem? gi, string reason)
@@ -603,10 +670,11 @@ namespace StackManager.Utilities
 
 			StackableItem? stack = gi.m_StackableItem;
 			if (stack == null) return;
-			if (!AddedStackables.Contains(stack)) return;
+			if (!FoodStackingRules.IsOwnStack(gi)) return;
 
-			// A stack of one is allowed to be a part: that is exactly what the game itself hands out after a bite
-			if (stack.m_Units < 2) return;
+			// A stack of one is allowed to be a part: that is exactly what the game itself hands out after a bite.
+			// A single piece that is heavier than a unit is a different matter and still has to be split.
+			if (stack.m_Units < 2 && !HoldsMoreThanOneUnit(gi)) return;
 			if (!FoodStackingRules.IsPartialUnit(gi)) return;
 
 			ContentKind kind = ReadContent(gi, out float content);
@@ -662,7 +730,7 @@ namespace StackManager.Utilities
 
 			StackableItem? stack = gi.m_StackableItem;
 			if (stack == null) return;
-			if (!AddedStackables.Contains(stack)) return;
+			if (!FoodStackingRules.IsOwnStack(gi)) return;
 
 			int units = stack.m_Units;
 			if (units <= 0) return;
@@ -673,6 +741,54 @@ namespace StackManager.Utilities
 
 			ContentKind kind = ReadContent(gi, out float content);
 			int id = stack.GetInstanceID();
+
+			// A part that has settled is not a stack, whatever component it arrived with. Stripping it here rather
+			// than refusing it in every merge rule is what stops it being poured into a pile as a whole unit
+			if (kind == ContentKind.Food && units <= 1 && !IsFresh(gi) && !FoodStackingRules.IsFullUnit(gi))
+			{
+				StripPartComponent(gi, stack);
+				return;
+			}
+
+			// The carcass award merges the leftover into a stack and then writes the leftover's share over the
+			// calories of whatever the merge returned - which is this stack. The merge itself is correct; the write
+			// that follows is not, and it lands a millisecond later, so the note taken at merge time is the only
+			// record of the count the stack should carry. Undo that write instead of letting the split below divide
+			// by it and throw the difference away.
+			// Only the settle pass can spend a note, and it runs once the award has finished writing. Everything
+			// between the merge and that write - the transfer hooks, the merge hook's own sweep - therefore looks
+			// at a stack that is still whole and would spend the note a millisecond too early.
+			if (kind == ContentKind.Food && s_SettlingMerges && s_MergeNotes.ContainsKey(id))
+			{
+				s_MergeNotes.TryGetValue(id, out MergeNote? spent);
+				s_MergeNotes.Remove(id);
+
+				if (spent != null && spent.Units == units
+					&& TryGetBaseline(gi, kind, out Baseline? mergeBaseline) && mergeBaseline != null
+					&& mergeBaseline.UnitContent > 0f && content < mergeBaseline.UnitContent - Epsilon)
+				{
+					MergeNote note = spent;
+					float share = Mathf.Clamp01(content / mergeBaseline.UnitContent);
+
+					if (RepairSplitMerge(gi, stack, kind, mergeBaseline, note.Units, share, reason, out int keptUnits))
+					{
+						s_Tracks[id] = new Track
+						{
+							Gear = gi,
+							Units = keptUnits,
+							Content = mergeBaseline.UnitContent,
+							PendingContent = mergeBaseline.UnitContent,
+							PendingSince = 0f
+						};
+
+						return;
+					}
+				}
+			}
+
+			// A portion heavier than a unit is caught here, before anything repairs it, because the numbers on it at
+			// this moment are the only record of which writer left it that way
+			ReportOverfull(gi, stack, kind, content);
 
 			if (!s_Tracks.TryGetValue(id, out Track? track) || track.Gear != gi)
 			{
@@ -719,6 +835,104 @@ namespace StackManager.Utilities
 			track.Content = content;
 			track.PendingContent = content;
 			track.PendingSince = 0f;
+		}
+
+		/// <summary>
+		/// Records the unit count a stack carries right after a merge, so a write that lands on it afterwards can be
+		/// told apart from anything the player did.
+		/// </summary>
+		/// <remarks>
+		/// Called from the merge hook, which runs before the caller gets its hands on the returned item. The carcass
+		/// award writes the leftover's share into the calories of that item a moment later, and when the merge happened
+		/// the item is this stack. Only food is recorded: a powder or a liquid states the total of the stack, so a merge
+		/// on one of those moves the amount with the count and <see cref="ApplyMerge"/> handles it.
+		/// </remarks>
+		public static void NoteMerged(GearItem? gi)
+		{
+			if (gi == null) return;
+			if (s_Loading) return;
+
+			StackableItem? stack = gi.m_StackableItem;
+			if (stack == null) return;
+
+			try
+			{
+				if (ReadContent(gi, out _) != ContentKind.Food) return;
+
+				s_MergeNotes[stack.GetInstanceID()] = new MergeNote
+				{
+					Gear = gi,
+					Time = Time.unscaledTime,
+					Units = stack.m_Units
+				};
+
+				if (s_MergeNotes.Count > TrackLimit) s_MergeNotes.Clear();
+			}
+			catch (Exception e)
+			{
+				DebugLog.Write($"Merge note failed: {e.Message}");
+			}
+		}
+
+		/// <summary>
+		/// Repairs every stack that took a merge in during one award call, then forgets the notes.
+		/// </summary>
+		/// <remarks>
+		/// The award writes the leftover's share over the calories of whatever the merge handed back, and it does
+		/// that after the merge has returned, so nothing observes the write while it happens - only the state it
+		/// leaves behind. This runs from the end of the award, which is the first moment that state is readable and
+		/// the last moment before the player can touch the stack.
+		/// </remarks>
+		public static void SettleMergedNotes()
+		{
+			if (s_MergeNotes.Count == 0) return;
+
+			try
+			{
+				s_SettlingMerges = true;
+
+				foreach (MergeNote note in new List<MergeNote>(s_MergeNotes.Values))
+				{
+					GearItem? merged = note.Gear;
+					if (merged == null) continue;
+
+					try
+					{
+						Reconcile(merged, "carcass award", true);
+					}
+					catch (Exception e)
+					{
+						DebugLog.Write($"Merge settle failed: {e.Message}");
+					}
+				}
+			}
+			finally
+			{
+				s_SettlingMerges = false;
+				s_MergeNotes.Clear();
+			}
+		}
+
+		/// <summary>
+		/// Drops notes that were never read, so a merge into a stack that is not swept does not pile up.
+		/// </summary>
+		private static void PruneMergeNotes()
+		{
+			if (s_MergeNotes.Count == 0) return;
+
+			float now = Time.unscaledTime;
+			List<int>? stale = null;
+
+			foreach (KeyValuePair<int, MergeNote> entry in s_MergeNotes)
+			{
+				if (now - entry.Value.Time <= MergeNoteSeconds) continue;
+
+				(stale ??= new List<int>()).Add(entry.Key);
+			}
+
+			if (stale == null) return;
+
+			foreach (int key in stale) s_MergeNotes.Remove(key);
 		}
 
 		/// <summary>Syncs the stacks a container merge has just changed, used after the game merged something into it</summary>
@@ -831,6 +1045,10 @@ namespace StackManager.Utilities
 				Reconcile(entry.m_GearItem, "idle check", false);
 			}
 
+			// Two stacks of whole units are interchangeable by definition, and the game never joins them on its own
+			ConsolidateWholeUnits(inventory);
+
+			PruneMergeNotes();
 			PruneTracks();
 		}
 
@@ -861,6 +1079,140 @@ namespace StackManager.Utilities
 			}
 
 			return Mathf.Clamp01(perUnit / baseline.UnitContent);
+		}
+
+		/// <summary>How long an item that was just created is kept out of every merge</summary>
+		/// <remarks>
+		/// A harvest builds its portion from the prefab, which starts out as a complete unit, and writes the real yield
+		/// a few milliseconds later. For that window the portion looks exactly like something that may join a pile -
+		/// and the amount it is handed is a total for the item it was created as, so joining first makes the game write
+		/// that total over the pile's own calories. A second is far longer than the write takes and far shorter than
+		/// anything a player would notice, and the sweep joins the whole units afterwards anyway.
+		/// </remarks>
+		private const float FreshSeconds = 1f;
+
+		/// <summary>How long a just created item stays out of the tidy-up pass that merges whole units</summary>
+		/// <remarks>
+		/// The second above is about the amount, this one is about the item. Consolidating moves units out of one pile
+		/// and destroys it, so it must never decide the fate of something that was handed over a moment ago: a carcass,
+		/// a craft, a transfer and the split this class makes itself all produce an item whose count looks final long
+		/// before the game has finished with it. A rabbit portion that was still sitting on the prefab's own value was
+		/// emptied into a pile 1.1 s after it appeared, and whatever the harvest still meant to write into it had no
+		/// object left to land on. Ten seconds covers those hand-overs and is still shorter than it takes to walk back
+		/// to a container, which is when tidying is worth anything at all.
+		/// </remarks>
+		private const float ConsolidateGraceSeconds = 10f;
+
+		/// <summary>Items created this session, with the time they appeared</summary>
+		private static readonly Dictionary<int, float> s_Fresh = new();
+
+		/// <summary>Records an item as newly created, so no merge can take it in before it holds its own amount</summary>
+		internal static void MarkFresh(GearItem? gi)
+		{
+			if (gi == null) return;
+
+			if (s_Fresh.Count > TrackLimit)
+			{
+				// Both windows have long expired for anything this old, so the whole table is safe to drop
+				PruneFresh();
+			}
+
+			s_Fresh[gi.m_InstanceID] = Time.unscaledTime;
+		}
+
+		/// <summary>True while an item is still waiting for the amount it was created with</summary>
+		internal static bool IsFresh(GearItem? gi)
+		{
+			if (gi == null) return false;
+			if (!s_Fresh.TryGetValue(gi.m_InstanceID, out float created)) return false;
+
+			return Time.unscaledTime - created <= FreshSeconds;
+		}
+
+		/// <summary>True while an item was handed over too recently for the tidy-up pass to touch it</summary>
+		/// <remarks>
+		/// Read instead of removed, because the shorter window above has usually expired by the time this is asked and
+		/// dropping the entry there would let the tidy-up in again.
+		/// </remarks>
+		internal static bool IsNewlyReceived(GearItem? gi)
+		{
+			if (gi == null) return false;
+			if (!s_Fresh.TryGetValue(gi.m_InstanceID, out float created)) return false;
+
+			return Time.unscaledTime - created <= ConsolidateGraceSeconds;
+		}
+
+		/// <summary>Drops the timestamps of items that no window can still cover</summary>
+		private static void PruneFresh()
+		{
+			float now = Time.unscaledTime;
+
+			List<int>? stale = null;
+
+			foreach (KeyValuePair<int, float> entry in s_Fresh)
+			{
+				if (now - entry.Value <= ConsolidateGraceSeconds) continue;
+
+				(stale ??= new List<int>()).Add(entry.Key);
+			}
+
+			if (stale == null) return;
+
+			for (int i = 0; i < stale.Count; i++) s_Fresh.Remove(stale[i]);
+		}
+
+		/// <summary>True when a single unit of this stack holds more than one unit's worth</summary>
+		/// <remarks>
+		/// Only food is measured, because only food stores the amount of a single unit in a field the game multiplies
+		/// by the count: a powder or a liquid states the total of the stack and is read the other way round.
+		/// This is the one shape no stack may keep, whatever count it claims - a portion heavier than a unit has to be
+		/// turned into whole units plus a part, see <see cref="Normalize"/>.
+		/// </remarks>
+		private static bool HoldsMoreThanOneUnit(GearItem? gi)
+		{
+			if (gi == null) return false;
+
+			ContentKind kind = ReadContent(gi, out float content);
+			if (kind != ContentKind.Food) return false;
+
+			if (!TryGetBaseline(gi, kind, out Baseline? baseline)) return false;
+			if (baseline == null || baseline.UnitContent <= 0f) return false;
+
+			return content > baseline.UnitContent * (1f + SnapFraction);
+		}
+
+		/// <summary>Names a portion heavier than a unit, and where it is sitting</summary>
+		/// <remarks>
+		/// Reported once per shape rather than once per pass: the numbers are what tells the two writers apart - a
+		/// merge that raised the count of a part, and a yield that was divided across the count it landed on - so the
+		/// count is part of the key.
+		/// </remarks>
+		private static void ReportOverfull(GearItem gi, StackableItem stack, ContentKind kind, float content)
+		{
+			if (kind != ContentKind.Food) return;
+			if (content <= 0f) return;
+
+			if (!TryGetBaseline(gi, kind, out Baseline? baseline)) return;
+			if (baseline == null || baseline.UnitContent <= 0f) return;
+			if (content <= baseline.UnitContent * (1f + SnapFraction)) return;
+
+			string name = CommonUtilities.NormalizeName(gi.name) ?? gi.name ?? string.Empty;
+
+			ReportOnce($"overfull:{name}:{stack.m_Units}", $"Stack content: {name} holds "
+				+ $"{content / baseline.UnitContent:F2} units' worth in {stack.m_Units} unit(s), {Where(gi)} "
+				+ $"[{Audit(gi, kind)}]");
+		}
+
+		/// <summary>Where an item is, in the words the split gate uses</summary>
+		private static string Where(GearItem gi)
+		{
+			if (gi.m_InPlayerInventory) return "in the bag";
+			if (gi.m_IsInSatchel) return "in the satchel";
+
+			Container? home = HomeContainer(gi);
+			if (home != null) return $"in {(string.IsNullOrEmpty(home.name) ? "a container" : home.name)}";
+
+			return "outside every sweep";
 		}
 
 		public static float ToKilograms(ItemWeight weight)
@@ -1054,17 +1406,345 @@ namespace StackManager.Utilities
 		}
 
 		/// <summary>
+		/// Joins the stacks of one item that hold nothing but whole units.
+		/// </summary>
+		/// <remarks>
+		/// The game merges only when an item is added to the inventory, and it merges that item into a stack: two
+		/// stacks that already sit in the bag are never combined. A harvested portion carries its own weight in its
+		/// calories, so it matches no existing stack and lands as a stack of its own, and the repair then splits it
+		/// into whole units plus a leftover. Eight rabbits left eight stacks of one unit each and nothing ever joined
+		/// them. Whole units of one prefab are identical, so joining them moves a count and nothing else.
+		/// </remarks>
+		private static void ConsolidateWholeUnits(Inventory inventory)
+		{
+			if (!FoodStackingRules.IsEnabled) return;
+
+			Il2CppSystem.Collections.Generic.List<GearItemObject>? items = inventory.m_Items;
+			if (items == null) return;
+
+			int count = items.Count;
+			if (count < 2) return;
+
+			// A bag holds at most a handful of stacks of one kind, so a plain list per name is enough
+			Dictionary<string, List<GearItem>> keepers = new Dictionary<string, List<GearItem>>();
+			List<PendingMerge> merged = new List<PendingMerge>();
+
+			for (int i = 0; i < count; i++)
+			{
+				GearItemObject? entry = items[i];
+				if (entry == null) continue;
+
+				GearItem? gi = entry.m_GearItem;
+				if (!IsConsolidatable(gi)) continue;
+
+				string name = CommonUtilities.NormalizeName(gi!.name) ?? string.Empty;
+				if (name.Length == 0) continue;
+
+				if (!keepers.TryGetValue(name, out List<GearItem>? bucket))
+				{
+					bucket = new List<GearItem>();
+					keepers[name] = bucket;
+				}
+
+				GearItem? keeper = FindKeeper(bucket, gi);
+
+				if (keeper == null)
+				{
+					bucket.Add(gi);
+					continue;
+				}
+
+				int units = gi.m_StackableItem == null ? 0 : gi.m_StackableItem.m_Units;
+
+				if (!MoveUnits(keeper, gi)) continue;
+
+				merged.Add(new PendingMerge { Keeper = keeper, Emptied = gi, Units = units });
+			}
+
+			// The list must not change while it is being walked, so the empty shells go last
+			for (int i = 0; i < merged.Count; i++)
+			{
+				Discard(merged[i], inventory);
+			}
+		}
+
+		/// <summary>One merge that has been counted but not yet made permanent, so it can still be undone</summary>
+		private sealed class PendingMerge
+		{
+			internal GearItem Keeper = null!;
+			internal GearItem Emptied = null!;
+			internal int Units;
+		}
+
+		/// <summary>True for a stack this mod keeps in step that holds nothing but whole units</summary>
+		private static bool IsConsolidatable(GearItem? gi)
+		{
+			if (gi == null) return false;
+
+			StackableItem? stack = gi.m_StackableItem;
+			if (stack == null) return false;
+			if (stack.m_Units <= 0) return false;
+			if (!FoodStackingRules.IsOwnStack(gi)) return false;
+
+			// Only the items whose weight follows what they hold; gear the game stacks on its own keeps its own rules
+			if (ReadContent(gi, out _) == ContentKind.None) return false;
+
+			// A portion that is still waiting for its yield must not be emptied into a pile either, and one that was
+			// handed over a moment ago is left alone for longer: see ConsolidateGraceSeconds
+			if (IsNewlyReceived(gi)) return false;
+
+			// A part describes one unit and has to stay on its own
+			return !FoodStackingRules.IsPartialUnit(gi);
+		}
+
+		/// <summary>The first stack in the bucket this one can join, or null when it needs a bucket of its own</summary>
+		private static GearItem? FindKeeper(List<GearItem> bucket, GearItem gi)
+		{
+			for (int i = 0; i < bucket.Count; i++)
+			{
+				GearItem keeper = bucket[i];
+				if (keeper == null) continue;
+				if (!FoodStackingRules.AreInterchangeable(gi, keeper)) continue;
+				if (!FreshEnough(keeper, gi)) continue;
+
+				return keeper;
+			}
+
+			return null;
+		}
+
+		/// <summary>Two units only share a stack when their freshness is inside the limit the stack itself allows</summary>
+		private static bool FreshEnough(GearItem keeper, GearItem other)
+		{
+			try
+			{
+				StackableItem? stack = keeper.m_StackableItem;
+
+				// The game falls back to five percent when a prefab leaves the field empty; food is created with ten
+				float limit = stack == null ? 10f : stack.m_StackConditionDifferenceConstraint;
+				if (limit <= 0f) limit = 10f;
+
+				float difference = Math.Abs(keeper.GetNormalizedCondition() - other.GetNormalizedCondition()) * 100f;
+
+				return difference <= limit;
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		/// <summary>Adds the units of <paramref name="other"/> to <paramref name="keeper"/>, leaving the count in step</summary>
+		private static bool MoveUnits(GearItem keeper, GearItem other)
+		{
+			StackableItem? keepStack = keeper.m_StackableItem;
+			StackableItem? otherStack = other.m_StackableItem;
+
+			if (keepStack == null || otherStack == null) return false;
+
+			int units = otherStack.m_Units;
+			if (units <= 0) return false;
+
+			try
+			{
+				keepStack.m_Units += units;
+
+				if (keepStack.m_ShareStackWithGear == null)
+				{
+					keepStack.m_ShareStackWithGear = Array.Empty<StackableItem>();
+				}
+			}
+			catch (Exception e)
+			{
+				DebugLog.Write($"Consolidate: {other.name} could not join {keeper.name}, {e.Message}");
+				return false;
+			}
+
+			ReadContent(keeper, out float content);
+
+			s_Tracks[keepStack.GetInstanceID()] = new Track
+			{
+				Gear = keeper,
+				Units = keepStack.m_Units,
+				Content = content
+			};
+
+			string name = CommonUtilities.NormalizeName(keeper.name) ?? string.Empty;
+			DebugLog.Write($"Consolidate: {name} took {units} whole unit(s), now holds {keepStack.m_Units}");
+
+			return true;
+		}
+
+		/// <summary>Removes an emptied stack from the bag and destroys it, undoing the merge if it cannot leave</summary>
+		/// <remarks>
+		/// The count already moved by the time this runs, so a stack that cannot be taken out of the bag has to give its
+		/// units back: leaving both would hold the same units twice, which is worse than never consolidating.
+		/// </remarks>
+		private static void Discard(PendingMerge merge, Inventory inventory)
+		{
+			GearItem gi = merge.Emptied;
+			if (gi == null) return;
+
+			StackableItem? stack = gi.m_StackableItem;
+			if (stack != null) s_Tracks.Remove(stack.GetInstanceID());
+
+			try
+			{
+				inventory.RemoveGear(gi.gameObject, true);
+			}
+			catch (Exception e)
+			{
+				TakeBack(merge);
+				DebugLog.Write($"Consolidate: an emptied stack stayed in the bag, {e.Message}");
+				return;
+			}
+
+			try
+			{
+				UnityEngine.Object.Destroy(gi.gameObject);
+			}
+			catch (Exception e)
+			{
+				DebugLog.Write($"Consolidate: an emptied stack could not be destroyed, {e.Message}");
+			}
+		}
+
+		/// <summary>Puts the units of a merge that could not be finished back where they came from</summary>
+		private static void TakeBack(PendingMerge merge)
+		{
+			try
+			{
+				GearItem? keeper = merge.Keeper;
+				if (keeper == null) return;
+
+				StackableItem? stack = keeper.m_StackableItem;
+				if (stack == null) return;
+
+				// Writing the count goes through the patched setter, which scales a powder or a liquid back down
+				stack.m_Units = Mathf.Max(0, stack.m_Units - merge.Units);
+
+				ReadContent(keeper, out float content);
+
+				s_Tracks[stack.GetInstanceID()] = new Track
+				{
+					Gear = keeper,
+					Units = stack.m_Units,
+					Content = content
+				};
+			}
+			catch (Exception e)
+			{
+				DebugLog.Write($"Consolidate: a merge could not be undone, {e.Message}");
+			}
+		}
+
+		/// <summary>
+		/// Undoes a merge that took a part in and then had the part's share written over the whole stack.
+		/// </summary>
+		/// <remarks>
+		/// The carcass award hands its meat over one whole unit at a time and then writes the leftover's share into the
+		/// calories of whatever the award call returned. When that call merged, the returned item is the stack that
+		/// took the unit, so a stack of three whole units ends up stating three quarters of a unit instead of a full
+		/// one. Food states one unit's worth and the game multiplies it by the count, so a stack of three then describes
+		/// barely more than two units while claiming three, and the split that follows keeps the whole part of that
+		/// number and hands the rest out as a piece. The unit is divided away, never destroyed.
+		/// The part is handed back with the share it arrived with, so nothing moves between the two items and the stack
+		/// keeps exactly the whole units it earned.
+		/// </remarks>
+		/// <returns><c>true</c> when the stack was put back in step and the caller has nothing left to do.</returns>
+		private static bool RepairSplitMerge(GearItem gi, StackableItem stack, ContentKind kind, Baseline baseline,
+			int noteUnits, float share, string reason, out int keptUnits)
+		{
+			// The note records the count after the merge. Anything below two means the count no longer shows a stack
+			// that can hold whole units, so the note is stale and the caller's own repair should run instead.
+			int whole = Mathf.Max(1, noteUnits - 1);
+
+			keptUnits = whole;
+
+			string name = CommonUtilities.NormalizeName(gi.name) ?? string.Empty;
+
+			if (!gi.m_InPlayerInventory && !gi.m_IsInSatchel && HomeContainer(gi) == null)
+			{
+				ReportOnce($"merge-away:{name}", $"Stack content: {name} took a part in outside the inventory, the "
+					+ "repair waits until it is picked up");
+
+				return false;
+			}
+
+			GearItem? part = null;
+
+			try
+			{
+				part = gi.InstantiateStackable(1);
+			}
+			catch (Exception e)
+			{
+				ReportOnce($"merge-split-error:{name}", $"Stack content: the part {name} took in could not be handed "
+					+ $"back: {e.Message}");
+			}
+
+			if (part == null || part.m_StackableItem == null)
+			{
+				if (part != null) UnityEngine.Object.Destroy(part.gameObject);
+
+				// The count still has to come back down: leaving the count high over the share of one unit is the state
+				// the split below turns into a missing unit
+				stack.m_Units = whole;
+				SetWholeUnits(gi, kind, baseline, whole);
+
+				Main.Logger.Log($"Stack content: {name} kept {whole} whole units but the {share:F2} unit part it took "
+					+ "in could not be handed back, please report this with the log", FlaggedLoggingLevel.Always);
+
+				return true;
+			}
+
+			StackableItem partStack = part.m_StackableItem;
+
+			if (!AddedStackables.Contains(partStack)) AddedStackables.Register(partStack);
+
+			partStack.m_Units = 1;
+			SetPartialUnit(part, kind, baseline, share);
+
+			stack.m_Units = whole;
+			SetWholeUnits(gi, kind, baseline, whole);
+
+			s_Tracks[partStack.GetInstanceID()] = new Track
+			{
+				Gear = part,
+				Units = 1,
+				Content = baseline.UnitContent * share
+			};
+
+			StripPartComponent(part, partStack);
+
+			Container? home = HomeContainer(gi);
+
+			if (home != null)
+			{
+				PlaceInContainer(part, home);
+			}
+			else
+			{
+				PlaceInInventory(part, gi);
+			}
+
+			DebugLog.Write($"Stack content: {name} took a {share:F2} unit part in and the share was written over its "
+				+ $"calories, put back to {whole} whole units plus one {DescribePartial(share, baseline, kind)} piece "
+				+ $"({reason}) [{Audit(gi, kind)}]");
+
+			return true;
+		}
+
+		/// <summary>
 		/// Rebuilds a stack from the amount it holds: whole units stay in it, whatever is left over becomes its own unit.
 		/// </summary>
 		/// <returns>
 		/// <c>true</c> when the stack is in a state the caller can record, <c>false</c> when the repair has to be
-		/// retried later - a stack that is not in the player's inventory cannot be split, because there is nowhere
-		/// to put the leftover.
+		/// retried later - a stack with nowhere to put the leftover (on the ground, held by a curing box) cannot be
+		/// split.
 		/// </returns>
 		private static bool Normalize(GearItem gi, StackableItem stack, ContentKind kind, float content, string reason)
 		{
-			// A stack of one is allowed to be a part: that is exactly what the game itself hands out after a bite
-			if (stack.m_Units < 2) return true;
 			if (kind == ContentKind.None) return true;
 
 			string name = CommonUtilities.NormalizeName(gi.name) ?? string.Empty;
@@ -1077,9 +1757,15 @@ namespace StackManager.Utilities
 			if (baseline == null || baseline.UnitContent <= 0f) return true;
 
 			// Food states the amount of a single unit, the other two state the total of the stack
-			float totalUnits = kind == ContentKind.Food
-				? (stack.m_Units - 1) + content / baseline.UnitContent
-				: content / baseline.UnitContent;
+			int unitsBefore = stack.m_Units;
+			float totalUnits = TotalUnits(kind, unitsBefore, content, baseline.UnitContent);
+
+			// A stack of one is allowed to be a part - that is exactly what the game hands out after a bite - but only
+			// up to one unit's worth. A heavier piece is not a part of a unit at all: a carcass hands out 1.5 kg as one
+			// item, and letting it through whole is what left a two unit stack of 0.75 kg portions in its place.
+			// Only food is judged here: a powder or a liquid states the total of the stack, so one bag holding several
+			// kilos is described by Clamp and RebuildFromAmount, not by this.
+			if (unitsBefore < 2 && (kind != ContentKind.Food || totalUnits <= 1f + SnapFraction)) return true;
 
 			if (totalUnits <= Epsilon) return true;
 
@@ -1098,14 +1784,28 @@ namespace StackManager.Utilities
 				partial = 0f;
 			}
 
+			// A stack of several units holding less than one was never a legitimate stack: a part is what a single
+			// unit looks like after a bite, not a pile of them. Collapsing it to one unit keeps every calorie, and it
+			// is the only state the game can describe - leaving the count alone leaves a stack that no repair ever
+			// reaches, because every later pass lands on this line again and the save keeps writing it back.
+			if (whole < 1)
+			{
+				if (stack.m_Units <= 1) return true;
+
+				SetPartialUnit(gi, kind, baseline, Mathf.Clamp01(totalUnits));
+				stack.m_Units = 1;
+
+				DebugLog.Write($"Stack content: {name} held {totalUnits:F2} units spread over {unitsBefore}, "
+					+ $"collapsed to one ({reason}) [{Audit(gi, kind)}]");
+
+				return true;
+			}
+
 			if (partial <= Epsilon)
 			{
-				// Nothing whole left in it: the stack is one partly used unit, but the count is left exactly as the
-				// game has it so a broken save cannot be turned into a missing item here
-				if (whole < 1) return true;
+				// Whole units, just not the number the stack claims. Nothing has to be split, only recounted.
 				if (whole == stack.m_Units) return true;
 
-				// Whole units, just not the number the stack claims. Nothing has to be split, only recounted.
 				SetWholeUnits(gi, kind, baseline, whole);
 				stack.m_Units = whole;
 
@@ -1115,11 +1815,12 @@ namespace StackManager.Utilities
 				return true;
 			}
 
-			if (whole < 1) return true;
+			// The leftover has to go somewhere. A stack in a container puts it in that same container; anything else -
+			// dropped on the ground, held by a curing box - is left exactly as it is and retried once the player picks
+			// it up.
+			Container? home = HomeContainer(gi);
 
-			// The leftover has to go somewhere; a stack that is not in the bag has nowhere to put it, so it is left
-			// exactly as it is and retried once the player picks it up
-			if (!gi.m_InPlayerInventory && !gi.m_IsInSatchel)
+			if (!gi.m_InPlayerInventory && !gi.m_IsInSatchel && home == null)
 			{
 				ReportOnce($"away:{name}", $"Stack split: {name} holds {totalUnits:F2} units but is not in the player "
 					+ "inventory, the split waits until it is");
@@ -1158,15 +1859,92 @@ namespace StackManager.Utilities
 			SetWholeUnits(gi, kind, baseline, whole);
 			stack.m_Units = whole;
 
+			ReadContent(gi, out float kept);
 			ReadContent(part, out float partContent);
+
+			// Both halves are read back before the part is handed over. The amount is a plain field, but the count is
+			// written through a setter the game also uses, and a split that invents or drops food is worse than one
+			// that never ran - so the whole split is undone when the two do not add up.
+			float expected = totalUnits * baseline.UnitContent;
+			float actual = kind == ContentKind.Food ? kept * stack.m_Units + partContent : kept + partContent;
+
+			if (!Nearly(actual, expected))
+			{
+				Restore(gi, stack, kind, unitsBefore, content, baseline);
+				UnityEngine.Object.Destroy(part.gameObject);
+
+				Main.Logger.Log($"Stack split: {name} would have turned {expected:F3} of content into {actual:F3}, "
+					+ "so the split was undone - please report this with the log", FlaggedLoggingLevel.Always);
+
+				return true;
+			}
+
 			s_Tracks[partStack.GetInstanceID()] = new Track { Gear = part, Units = 1, Content = partContent };
 
-			PlaceInInventory(part, gi);
+			// The copy carries the component of the stack it came from. A part is not a stack, and leaving it attached
+			// is what let a sorter pour it into a pile as one whole unit before the next sweep could look at it
+			StripPartComponent(part, partStack);
+
+			if (home != null)
+			{
+				PlaceInContainer(part, home);
+			}
+			else
+			{
+				PlaceInInventory(part, gi);
+			}
 
 			DebugLog.Write($"Stack split: {name} held {totalUnits:F2} units worth, now {whole} full units plus one "
 				+ $"{DescribePartial(partial, baseline, kind)} piece ({reason}) [{Audit(gi, kind)}]");
 
 			return true;
+		}
+
+		/// <summary>The number of units a stack's amount is worth, the partial last unit included</summary>
+		/// <remarks>
+		/// A powder or a liquid keeps the total of the whole stack in one field, so the amount is divided by one unit.
+		/// Food keeps the amount of a single unit, which the game multiplies by the count itself, so that count has to
+		/// be applied here as well - applied once, a stack of two half eaten pieces reads as one and a half pieces, and
+		/// the half that is missing is then split off as real food that was never there.
+		/// </remarks>
+		private static float TotalUnits(ContentKind kind, int units, float content, float unitContent)
+		{
+			if (unitContent <= 0f) return 0f;
+
+			float share = content / unitContent;
+
+			// A stack that states the total of all its units is recognised by that total matching the count exactly:
+			// a single unit cannot hold more than one, so nothing else produces this ratio
+			if (kind != ContentKind.Food) return share;
+
+			return share > 1f && Nearly(share, units) ? share : share * units;
+		}
+
+		/// <summary>Puts a stack back to the amount and count it had before a repair was attempted</summary>
+		private static void Restore(GearItem gi, StackableItem stack, ContentKind kind, int units, float content,
+			Baseline baseline)
+		{
+			switch (kind)
+			{
+				case ContentKind.Powder:
+					if (gi.m_PowderItem != null) gi.m_PowderItem.m_Weight = FromKilograms(content);
+					break;
+
+				case ContentKind.Liquid:
+					if (gi.m_LiquidItem != null) gi.m_LiquidItem.m_Liquid = ItemLiquidVolume.FromLiters(content);
+					break;
+
+				case ContentKind.Food:
+					if (gi.m_FoodItem != null) gi.m_FoodItem.m_CaloriesRemaining = content;
+
+					// A food item always carries the weight of one whole unit, see SetPartialUnit
+					gi.WeightKG = FromKilograms(baseline.UnitWeightKg);
+					break;
+			}
+
+			ResizeLimit(gi, kind, units, content);
+
+			stack.m_Units = units;
 		}
 
 		/// <summary>Fills a stack with the amount every unit in it needs</summary>
@@ -1538,6 +2316,91 @@ namespace StackManager.Utilities
 			if (!Holds(inventory, part))
 			{
 				Main.Logger.Log($"Stack split: the inventory did not take the leftover of {source.name}", FlaggedLoggingLevel.Always);
+			}
+		}
+
+		/// <summary>
+		/// The container this stack currently sits in, or null when it is in the bag or on the ground.
+		/// </summary>
+		/// <remarks>
+		/// <c>m_LastContainer</c> is the game's own back reference, but it is a "last seen" field: it keeps pointing at
+		/// a container after the item has been taken out of it, and the item may be in the bag by then. The container's
+		/// own list is what decides, so the reference is only used to find the candidate.
+		/// </remarks>
+		private static Container? HomeContainer(GearItem gi)
+		{
+			try
+			{
+				Container? container = gi.m_LastContainer;
+				if (container == null) return null;
+				if (container.m_Items == null) return null;
+
+				int id = gi.m_InstanceID;
+				int count = container.m_Items.Count;
+
+				for (int i = 0; i < count; i++)
+				{
+					GearItemObject? entry = container.m_Items[i];
+					if (entry == null) continue;
+
+					GearItem? item = entry.m_GearItem;
+					if (item == null) continue;
+					if (item.m_InstanceID == id) return container;
+				}
+			}
+			catch
+			{
+			}
+
+			return null;
+		}
+
+		/// <summary>Puts a split-off part into the container the stack it came from lives in</summary>
+		/// <remarks>
+		/// <c>Container.AddGear</c> validates nothing, not the kind and not the capacity, so the room is checked here:
+		/// a repair must never push a container past what it can hold.
+		/// </remarks>
+		private static void PlaceInContainer(GearItem part, Container container)
+		{
+			if (part == null || container == null) return;
+
+			if (!HasRoom(container, part))
+			{
+				Main.Logger.Log($"Stack split: {container.name} is full, the leftover of {part.name} waits", FlaggedLoggingLevel.Always);
+				UnityEngine.Object.Destroy(part.gameObject);
+
+				return;
+			}
+
+			part.m_InPlayerInventory = false;
+			part.m_IsInSatchel = false;
+
+			try
+			{
+				container.AddGear(part);
+			}
+			catch (Exception e)
+			{
+				Main.Logger.Log($"Stack split: the container did not take the leftover of {part.name}: {e.Message}", FlaggedLoggingLevel.Always);
+			}
+		}
+
+		/// <summary>True when the container still has room for one more part</summary>
+		private static bool HasRoom(Container container, GearItem part)
+		{
+			try
+			{
+				float capacity = ToKilograms(container.m_Capacity);
+				if (capacity <= 0f) return true;
+
+				float used = ToKilograms(container.GetTotalWeightKG());
+				float needed = ToKilograms(part.GetItemWeightKG(false));
+
+				return used + needed <= capacity + 0.001f;
+			}
+			catch
+			{
+				return true;
 			}
 		}
 

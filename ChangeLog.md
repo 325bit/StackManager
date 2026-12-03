@@ -1,3 +1,200 @@
+# Stack Manager v1.4.8
+
+## Added
+
+- **A setting that removes the cause instead of repairing the effect.** `Keep carcass pieces apart` keeps the meat of
+  a carcass out of every existing stack for as long as the carcass is being emptied, by setting `DoNotStack` on the
+  award calls for the length of `Panel_BodyHarvest.TransferGearFromCarcassToInventoryByWeight`. Each piece then lands
+  as its own item with its own calories, which is the state the award path is written for, and the whole units are
+  joined afterwards by the ordinary sweep - a path that moves counts and never rewrites calories.
+  Default is **No**, which keeps the repair described in 1.4.6 and 1.4.7 and touches nothing outside a stack that
+  actually took a merge in. **Yes** trades a few grid slots for a few seconds in exchange for never repairing
+  anything. Both modes end with the same bag; only the route differs.
+- The award span is stamped with the frame it was opened in, so an award that throws cannot leave later items of the
+  same frame out of their stacks.
+
+# Stack Manager v1.4.7
+
+## Fixed
+
+- **The repair for a merged carcass leftover could fire on a bite instead.** A note taken at merge time is only
+  evidence of the award's write while the award is still running. Once it has finished, a stack that took whole units
+  in and nothing else is a normal stack, and lowering its calories by eating is indistinguishable from the damage the
+  note describes - the repair would then hand back a part that was never eaten and duplicate the meat. The note is now
+  spent only by the settle pass at the end of the award call, which is also the only place it is read: everything
+  between the merge and the award's write sees a stack that is still whole, and a note left over from an ordinary
+  merge is dropped when it goes stale.
+- The award settle runs once per award call, not once per piece, so the repair does not race the award's own loop.
+
+# Stack Manager v1.4.6
+
+## Fixed
+
+- **A carcass leftover that merged into a stack took a whole unit with it.** The award path hands meat over one whole
+  unit at a time and then writes the leftover's share into the calories of whatever the award call returned. When that
+  call merged instead of instantiating, the returned item is the existing stack, so a pile of two whole units was told
+  that one unit is worth 0.46 of its calories. Food states one unit's worth and the game multiplies it by the count, so
+  the pile then described 1.38 units while claiming two, and the repair kept the whole part of that number and handed
+  the rest out as a piece. Two rabbits landed as `1 + 0.4 + 0.5` instead of `2 + 0.4 + 0.5` - the whole unit was
+  divided away, never destroyed; a full probe run over three carcasses recorded no destroyed and no removed item.
+  `StackContentSync.ReconcileStack` now recognises the signature - the count rose while the amount of one unit came out
+  lower - and `RepairSplitMerge` puts the stack back to its whole units at full calories and hands the part back as its
+  own item. See `docs/DEBUG-carcass-merged-part.md`.
+- The part is handed back with the share it arrived with, so the repair moves nothing between the two items: a stack
+  that took a part in is left with exactly the whole units it had.
+
+# Stack Manager v1.4.5
+
+## Fixed
+
+- **A part kept the stackable component, which is what let it be poured into a pile as a whole unit.** The component
+  is added in `GearItem.Awake`, where every food item still holds the prefab's own value, so the "is this a complete
+  unit" test passes for the carcass remainder as well - and the piece this mod splits off carries a copy of the
+  component it was cloned from. A merge only moves the count, so a 0.63 kg piece handed over a full kilo: the piece
+  vanished from the grid and the pile grew by meat that never existed. The load path has always stripped the component
+  from a part (`GearItem_Deserialize.StripFromPartialUnit`); the same strip now runs when the item settles, and
+  immediately on the piece a split produces. A part is now an ordinary vanilla item: it cannot be poured into a pile,
+  cannot take units in, and is not a consolidation candidate - not because a rule remembers to refuse it, but because
+  it no longer carries the component those paths look for.
+- `StackContentSync.StripPartComponent` is the single implementation; `GearItem_Deserialize` calls it instead of
+  keeping its own copy.
+
+## Note
+
+- 1.4.4 was built before its version constant was bumped, so the log from that run reports `StackManager v1.4.3`.
+  The consolidation grace it introduced was in that build; only the reported version was wrong.
+
+---
+
+# Stack Manager v1.4.4
+
+## Fixed
+
+- **The tidy-up pass emptied a portion that had just been handed over into a pile, 1.1 s after it appeared.** A
+  butchery log shows a rabbit portion created at 16:46:08.835 holding the prefab's own value, still unchanged at
+  16:46:09.675, and gone at 16:46:09.937 when `Consolidate` moved its single unit into a pile. Whatever the harvest
+  still meant to write into that object had nothing left to land on, and the portion stayed at exactly one kilo
+  instead of the yield the carcass held. The one-second window was measured against the amount arriving, which is not
+  the same thing as the game being finished with the item: a carcass, a craft, a transfer and this class's own split
+  all hand over an item whose count already looks final.
+- A freshly created item is now kept out of the whole-unit consolidation for ten seconds. It is excluded from the
+  pass entirely - neither donor nor keeper - so the tidy-up can never be the thing that decides the fate of something
+  the player just received. Older piles are still joined exactly as before, and the merge rules that guard a portion
+  against absorbing or joining another item keep their one-second window, which is about the amount rather than the
+  item.
+- The freshness table no longer deletes a timestamp when the short window expires. Reading it removed the entry, so
+  the longer window could never have fired.
+
+---
+
+# Stack Manager v1.4.3
+
+## Fixed
+
+- **A harvested portion could merge into an existing pile before it was handed its yield, and the pile's own meat
+  disappeared.** A portion is built from the prefab, so for a few milliseconds it is a complete unit - which is
+  exactly what the merge rules are looking for. The harvest then writes the yield as the *total* of the item it
+  created, distributed over however many units that item has by then. Joining a pile first turned "1.39 kg for this
+  one item" into "1.39 kg for the whole pile": two kilos of meat already in the bag were replaced by the new yield
+  and never came back. Nothing in the mod could see it either, because at the moment of the merge both sides were
+  complete units and every content-based rule agreed they were interchangeable.
+- A freshly created portion is now kept out of every merge for one second, in both directions, and out of the
+  whole-unit consolidation as well. It lands as its own stack, receives its yield, and is split into whole units plus
+  a leftover by the next sweep - after which the whole units are joined into the pile by the consolidation pass,
+  which is content-aware and cannot lose anything.
+
+---
+
+# Stack Manager v1.4.2
+
+## Fixed
+
+- **A harvested portion's whole yield could be swallowed by a leftover in the bag.** The rule "a part must never be
+  the stack that other units merge into" skipped any item that carried no `StackableItem`, on the assumption that
+  such an item could not be a merge target at all. It can: a part is stripped of that component on purpose, and the
+  game then matches it by prefab alone, raises its count and leaves its calories where they were. A fresh 1.0 kg
+  portion - which is still a full unit for the instant before the harvest writes its yield - merged into a 0.33 kg
+  leftover, and what came out was two units holding the leftover's calories and nothing else. The leftover is now
+  judged on its content whether or not it still carries the component, the same way it is already judged on the way
+  in.
+
+---
+
+# Stack Manager v1.4.1
+
+## Fixed
+
+- **A portion heavier than one unit was never split, and a stack of two of them could sit there forever.** The repair
+  that turns an amount into whole units plus a leftover opened with "a stack of one is allowed to be a part", which is
+  true for a piece that has been eaten down but not for a piece that is heavier than a unit. A rabbit carcass hands
+  out 1.5 kg of meat as a single item, so 1.5 kg stayed 1.5 kg and showed up as a stack of two 0.75 kg portions
+  instead of 1.0 kg plus 0.5 kg. The guard now only lets a single unit through when it holds one unit's worth or less.
+- **The same shape could also be cut down instead of split, which deleted the difference.** The check that keeps a
+  copied stack from claiming the amount of the stack it came from cut anything heavier than one unit back to one
+  unit. Food keeps the amount of a single unit, so a copy never inherits a total, and that shape is a real portion:
+  the cut now leaves food alone and lets the split turn it into whole units plus a leftover.
+- **A single piece heavier than a unit was also skipped when a merge put it in that state**, because the same
+  "a stack of one is allowed to be a part" test stood in front of the repair there too.
+
+## Diagnostics
+
+- A portion heavier than a unit is now named in the log once per shape, with its unit count, its calories, the weight
+  the game reports and where the item is sitting. That line is the only record of which writer left it in that state,
+  and it is what the next report of this bug needs.
+
+---
+
+# Stack Manager v1.4.0
+
+## Added
+
+- **Whole units of one item are now joined into a single stack.** The rule has always been "only a full unit joins a
+  stack", and the repair that enforces it split every stack into whole units plus a leftover. Nothing ever did the
+  opposite, and the game does not do it either: it merges only when an item is added to the inventory, and only into
+  an existing stack. A butchery session made this visible - eight rabbits, each harvested portion carrying its own
+  weight in its calories (1.39 kg of meat is 695 cal in one unit), so every portion matched no existing stack, landed
+  as a stack of its own, and was then split into one whole unit plus a 0.39 kg piece. Eight rabbits left eight stacks
+  of one unit each and the pile the player expected never formed. Bear meat only looked right because one bear
+  harvest yields ninety units in a single item. The idle sweep now joins stacks of the same prefab whose content is
+  whole units - those are identical by definition, so the merge moves a count and nothing else. Freshness still has
+  to be inside the limit the stack itself allows, a part is never a target, and a merge that cannot be finished is
+  undone rather than counted twice.
+
+## Fixed
+
+- **A damaged stack sitting in a container was never repaired.** `Normalize` refused to split anything outside the
+  player's inventory, on the assumption that the item would be picked up later; a stack in a container never is, and
+  nothing sweeps containers. The leftover now goes into the container the stack lives in, with a capacity check
+  because `Container.AddGear` validates nothing. A stack on the ground or held by a curing box keeps the old
+  behaviour.
+
+---
+
+# Stack Manager v1.3.13
+
+## Fixed
+
+- **A stack could hold four pieces while carrying the calories of one, and nothing would ever split it.** After a
+  batch of ptarmigan carcasses was butchered, the save held `GEAR_RawMeatPtarmigan` as a stack of four units at
+  39.19 cal each - 0.31 kg for four pieces that should weigh four kilos. Two gaps combined. First, every rule in
+  `FoodStackingRules` opened with `AddedStackables.Contains(stack)`, and that registry only holds components this
+  session created; a food stack read back from a save is rebuilt by the game from the prefab and never passes
+  through it, so `KeepsOutOfStack`, `RefusesToTakeUnits` and `CanStackItems` all skipped it - the log holds six
+  refusals of a piece trying to *enter* a stack and not one of a *target*, while five such stacks sat in the save.
+  Second, `KeepsOutOfStack` returned early for an item with no component on the assumption that it "cannot be
+  merged by the vanilla entry points anyway", which this mod's own merge prefixes contradict, and
+  `StripFromPartialUnit` removes the component from every partial single unit while loading - 40 of the 108 food
+  items in that inventory carry none. Food is now recognised by what it holds rather than by the registry
+  (`IsOwnStack`), and a part is judged by its content whether or not it carries a component.
+- **A stack holding less than one unit was left alone forever.** `Normalize` rebuilt a stack from its amount, but
+  bailed out at `whole < 1` so a piece that had been eaten down would not be turned into a missing item. The same
+  line caught stacks that were never legitimate: all five in that save were below one unit (0.31, 0.41, 0.93, 0.46
+  and 0.90 kg) and no stack above one unit was partial. Every idle check reached the line and returned without a
+  log, so the save kept writing them back. A stack of several units below one unit is now collapsed to a single
+  unit with its calories intact, which is the only state the game can describe.
+
+---
+
 # Stack Manager v1.3.12
 
 ## Fixed

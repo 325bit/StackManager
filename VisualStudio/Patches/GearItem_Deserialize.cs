@@ -92,9 +92,9 @@ namespace StackManager.Patches
 
 				// The count is saved but the component is not, so the game rebuilds it from the prefab while loading
 				// and it never goes through AddStackable - which leaves every rule in this mod treating it as
-				// someone else's and skipping it. Only a name this mod is configured to stack as whole portions is
-				// claimed back, so a component the game made stackable on its own is left alone.
-				if (savedUnits > 1 && !AddedStackables.Contains(stack) && FoodStackingRules.IsManagedItem(__instance))
+				// someone else's and skipping it. Food is claimed by what it holds and the configured names by name,
+				// so a component the game made stackable on its own is left alone.
+				if (savedUnits > 1 && !AddedStackables.Contains(stack) && FoodStackingRules.IsOwnStack(__instance))
 				{
 					AddedStackables.Register(stack);
 
@@ -234,18 +234,7 @@ namespace StackManager.Patches
 			if (!AddedStackables.Contains(stack)) return;
 			if (FoodStackingRules.IsFullUnit(gi)) return;
 
-			DropComponent(gi, stack);
-
-			DebugLog.Write($"Unstackable {gi.name}: it is no longer a complete unit");
-		}
-
-		private static void DropComponent(GearItem gi, StackableItem stack)
-		{
-			AddedStackables.TryUnregister(stack);
-			StackContentSync.Forget(stack);
-
-			gi.m_StackableItem = null;
-			UnityEngine.Object.Destroy(stack);
+			StackContentSync.StripPartComponent(gi, stack);
 		}
 
 		private static int ReadUnits(string? serialized)

@@ -134,6 +134,10 @@ namespace StackManager.Patches
 
 			DebugLog.Write($"AddStack FOOD: {name} ({DescribeContent(gi)})");
 
+			// The item is complete right now, but a carcass or a recipe may hand it its real amount a few
+			// milliseconds later. Until that has happened it must not merge - see StackContentSync.MarkFresh
+			StackContentSync.MarkFresh(gi);
+
 			AddStackable(gi, constraint);
 		}
 
