@@ -188,6 +188,25 @@ namespace StackManager.Patches
 		}
 
 		/// <summary>
+		/// Gives the item a component this mod owns when it has none, and answers whether it now stacks.
+		/// </summary>
+		/// <remarks>
+		/// Needed by the evolution repair, which builds a stack the game never creates itself: the target of an
+		/// evolution is usually a prefab without a stackable component, and without one the copy can only ever hold a
+		/// single unit. The loose condition constraint is used because the copy is counted, not compared by freshness.
+		/// </remarks>
+		internal static bool TryEnsureStackable(GearItem gi)
+		{
+			if (gi == null) return false;
+			if (gi.m_StackableItem != null) return true;
+			if (gi.gameObject.GetComponent<StackableItem>() != null) return true;
+
+			AddStackable(gi, NoConditionDifferenceConstraint);
+
+			return gi.m_StackableItem != null;
+		}
+
+		/// <summary>
 		/// One line per food prefab describing how its data is actually laid out, which decides whether it can stack.
 		/// </summary>
 		/// <remarks>

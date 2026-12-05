@@ -34,6 +34,9 @@ honest: weights, contents and recipe requirements stay correct after a merge, a 
 - Two stacks that carry their amount in one place - a powder or a liquid - merge into the sum of what they hold,
   instead of one of them being scaled up to the other's unit count.
 - A piece that is not whole never takes other pieces in, so a part cannot leave a stack claiming more than it holds.
+- A stack that dries, cures or otherwise turns into another item keeps every unit: 100 herb leaves become 100 dried
+  leaves, not one.
+- Eating a stack splits off one portion first, so a meal takes one pie out of twelve instead of draining the pile.
 - An insulated flask takes the bottles of a stack that fit instead of refusing the whole stack, and the flask's
   weight and contents are redrawn the moment a drink takes one out.
 
@@ -105,4 +108,4 @@ GEAR_SomeLiquid
 
 ## Version
 
-1.4.8 — see [ChangeLog.md](ChangeLog.md).
+1.4.9 — see [ChangeLog.md](ChangeLog.md).

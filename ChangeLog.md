@@ -1,3 +1,23 @@
+# Stack Manager v1.4.9
+
+## Fixed
+
+- **A stack that dries or cures kept one item instead of its units.** `Il2Cpp.EvolveItem.DoEvolution` instantiates the
+  target prefab exactly once and then destroys the source stack - bag, container or ground - without ever reading
+  `m_StackableItem.m_Units`, so 100 dried herb leaves became one. The units the game discards are now spawned as a copy
+  of the target before the source is destroyed, with the source's condition and its place, and given a stackable
+  component when the prefab has none. Targets whose amount is stored per unit (food, powder, liquid) are left to the
+  game with a line in the log, because a count written on top of those reads as a partly filled stack.
+- **Eating a stack during a crafting session drained the whole pile and destroyed most of it.** The meal is paid
+  progressively into the calories of one shared unit, while a craft asks for an immediate reconciliation of every
+  stack: mid meal the pile read as `0.01 units spread over 12` and the collapse branch wrote a count of one, deleting
+  eleven pies - and the displayed weight of the pile followed the single unit's calories down, which is why every pie
+  seemed to be eaten at once. `PlayerManager.UseFoodInventoryItem` now splits one unit out before the meal starts, so
+  the meal runs on the state vanilla expects. The collapse branch no longer writes a count of one at all: it hands the
+  units out as separate pieces, so no repair path can destroy units again.
+
+Details: `docs/DEBUG-evolution-units.md`, `docs/DEBUG-meal-and-repair-race.md`.
+
 # Stack Manager v1.4.8
 
 ## Added

@@ -1,4 +1,4 @@
-﻿using Il2CppTLD.Gear;
+using Il2CppTLD.Gear;
 using Il2CppTLD.IntBackedUnit;
 
 namespace StackManager.Utilities
@@ -97,6 +97,12 @@ namespace StackManager.Utilities
 
 		/// <summary>Ceiling on tracked stacks; the table is emptied when it is passed, see <see cref="PruneTracks"/></summary>
 		private const int TrackLimit = 4096;
+
+		/// <summary>
+		/// Ceiling on the pieces <see cref="Unstack"/> builds in one pass, so a damaged save cannot turn the sweep into a
+		/// burst of hundreds of instantiates.
+		/// </summary>
+		private const int UnstackLimit = 30;
 
 		private static readonly HashSet<string> s_Reported = new();
 
@@ -1493,8 +1499,30 @@ namespace StackManager.Utilities
 			// handed over a moment ago is left alone for longer: see ConsolidateGraceSeconds
 			if (IsNewlyReceived(gi)) return false;
 
+			// The item a running meal is paying against must keep its identity: merging it away would empty the item
+			// the eat action holds and move the payment onto whatever it merged into
+			if (IsMealSubject(gi)) return false;
+
 			// A part describes one unit and has to stay on its own
 			return !FoodStackingRules.IsPartialUnit(gi);
+		}
+
+		/// <summary>True for the item the running eat action is paying against</summary>
+		private static bool IsMealSubject(GearItem? gi)
+		{
+			if (gi == null) return false;
+
+			try
+			{
+				PlayerManager player = GameManager.GetPlayerManagerComponent();
+				if (player == null) return false;
+
+				return player.m_FoodItemEaten == gi;
+			}
+			catch
+			{
+				return false;
+			}
 		}
 
 		/// <summary>The first stack in the bucket this one can join, or null when it needs a bucket of its own</summary>
@@ -1504,6 +1532,7 @@ namespace StackManager.Utilities
 			{
 				GearItem keeper = bucket[i];
 				if (keeper == null) continue;
+				if (IsMealSubject(keeper)) continue;
 				if (!FoodStackingRules.AreInterchangeable(gi, keeper)) continue;
 				if (!FreshEnough(keeper, gi)) continue;
 
@@ -1785,20 +1814,15 @@ namespace StackManager.Utilities
 			}
 
 			// A stack of several units holding less than one was never a legitimate stack: a part is what a single
-			// unit looks like after a bite, not a pile of them. Collapsing it to one unit keeps every calorie, and it
-			// is the only state the game can describe - leaving the count alone leaves a stack that no repair ever
-			// reaches, because every later pass lands on this line again and the save keeps writing it back.
+			// unit looks like after a bite, not a pile of them. It is taken apart into one piece per unit instead of
+			// being collapsed to one, which was the same repair with two of its three inputs thrown away - the count
+			// and, once, eleven pies: the amount field is shared by every unit, so a stack that is being eaten from
+			// passes through this line, and the collapse answered a momentary reading by deleting the count.
 			if (whole < 1)
 			{
 				if (stack.m_Units <= 1) return true;
 
-				SetPartialUnit(gi, kind, baseline, Mathf.Clamp01(totalUnits));
-				stack.m_Units = 1;
-
-				DebugLog.Write($"Stack content: {name} held {totalUnits:F2} units spread over {unitsBefore}, "
-					+ $"collapsed to one ({reason}) [{Audit(gi, kind)}]");
-
-				return true;
+				return Unstack(gi, stack, kind, baseline, content, totalUnits, reason);
 			}
 
 			if (partial <= Epsilon)
@@ -1897,6 +1921,226 @@ namespace StackManager.Utilities
 			DebugLog.Write($"Stack split: {name} held {totalUnits:F2} units worth, now {whole} full units plus one "
 				+ $"{DescribePartial(partial, baseline, kind)} piece ({reason}) [{Audit(gi, kind)}]");
 
+			return true;
+		}
+
+		/// <summary>
+		/// Takes a stack that holds less than one unit apart into one piece per unit.
+		/// </summary>
+		/// <remarks>
+		/// Writing the count to one was the same repair with the count thrown away: it keeps every calorie but deletes
+		/// the units, and the amount is stored once for the whole stack, so a stack that is being eaten from - or one
+		/// that was damaged by an older build - paid for a momentary reading with real items. No state the game can
+		/// describe is reached by leaving it alone either, so the pile is split instead: each piece holds its share,
+		/// which for food is the amount the stack already states per unit and for a powder or a liquid is divided out.
+		/// </remarks>
+		/// <returns><c>true</c> when the stack is in a state the caller can record, <c>false</c> when it has nowhere
+		/// to put the pieces yet.</returns>
+		private static bool Unstack(GearItem gi, StackableItem stack, ContentKind kind, Baseline baseline, float content,
+			float totalUnits, string reason)
+		{
+			string name = CommonUtilities.NormalizeName(gi.name) ?? string.Empty;
+			int units = stack.m_Units;
+
+			// A pile of hundreds is not worth a frame-long burst of instantiates, and no legitimate state reaches this
+			// line with that count: it is either a save written by an older build or a stack mid-repair. Leave it and
+			// say so once rather than stall the game.
+			if (units > UnstackLimit)
+			{
+				ReportOnce($"unstack-capped:{name}", $"Stack unstack: {name} holds {totalUnits:F2} units over {units}, "
+					+ "too many pieces to split, left as it is");
+
+				return true;
+			}
+
+			Container? home = HomeContainer(gi);
+
+			if (!gi.m_InPlayerInventory && !gi.m_IsInSatchel && home == null)
+			{
+				ReportOnce($"unstack-away:{name}", $"Stack unstack: {name} holds {totalUnits:F2} units over {units} "
+					+ "but is not in the player inventory, the split waits until it is");
+
+				return false;
+			}
+
+			float piece = kind == ContentKind.Food ? content : content / units;
+			float fraction = Mathf.Clamp01(piece / baseline.UnitContent);
+
+			List<GearItem> parts = new List<GearItem>();
+
+			for (int i = 1; i < units; i++)
+			{
+				GearItem? part = null;
+
+				try
+				{
+					part = gi.InstantiateStackable(1);
+				}
+				catch (Exception e)
+				{
+					part = null;
+					ReportOnce($"unstack-error:{name}", $"Stack unstack failed for {name}: {e.Message}");
+				}
+
+				if (part == null || part.m_StackableItem == null)
+				{
+					if (part != null) UnityEngine.Object.Destroy(part.gameObject);
+
+					foreach (GearItem made in parts) UnityEngine.Object.Destroy(made.gameObject);
+
+					return true;
+				}
+
+				StackableItem partStack = part.m_StackableItem;
+
+				if (!AddedStackables.Contains(partStack)) AddedStackables.Register(partStack);
+
+				partStack.m_Units = 1;
+				SetPartialUnit(part, kind, baseline, fraction);
+
+				try
+				{
+					part.m_CurrentHP = gi.m_CurrentHP;
+				}
+				catch (Exception)
+				{
+				}
+
+				parts.Add(part);
+			}
+
+			// The stack itself keeps one piece, so the count and the total are both split evenly
+			SetPartialUnit(gi, kind, baseline, fraction);
+			stack.m_Units = 1;
+
+			foreach (GearItem part in parts)
+			{
+				StackableItem? partStack = part.m_StackableItem;
+				if (partStack == null) continue;
+
+				s_Tracks[partStack.GetInstanceID()] = new Track { Gear = part, Units = 1, Content = piece };
+
+				// A piece is not a stack; leaving the component attached is what lets a sorter pour it into a pile
+				if (kind == ContentKind.Food) StripPartComponent(part, partStack);
+
+				if (home != null)
+				{
+					PlaceInContainer(part, home);
+				}
+				else
+				{
+					PlaceInInventory(part, gi);
+				}
+			}
+
+			DebugLog.Write($"Stack unstack: {name} held {totalUnits:F2} units over {units}, now {units} pieces of "
+				+ $"{DescribePartial(fraction, baseline, kind)} ({reason}) [{Audit(gi, kind)}]");
+
+			return true;
+		}
+
+		/// <summary>
+		/// Hands a meal one unit of its own instead of the stack it was started from.
+		/// </summary>
+		/// <remarks>
+		/// A stack states its amount once and the game multiplies it by the count, so a meal paid against a stack lowers
+		/// the reading of every unit at the same time, and the count is settled by native code no hook can see. Vanilla
+		/// hides this by settling the whole meal at progress 1 in a single write; a presentation that pays it out over
+		/// ten seconds shows the pile shrinking, and a repair pass inside that window reads the half paid amount as a
+		/// stack holding less than one unit. Handing the meal a single unit restores the state the game is written for:
+		/// the stack is untouched, the meal is paid by the piece, and the piece is destroyed at the end of it.
+		/// </remarks>
+		/// <returns><c>true</c> when the item to eat was replaced by a single unit.</returns>
+		internal static bool TryHandOneUnitToMeal(ref GearItem? gi, string reason)
+		{
+			if (s_Loading) return false;
+			if (gi == null) return false;
+
+			StackableItem? stack = gi.m_StackableItem;
+			if (stack == null) return false;
+
+			int units = stack.m_Units;
+			if (units <= 1) return false;
+
+			// Only food is eaten a unit at a time; a powder or a liquid keeps the total of the stack and is drunk or
+			// used by amount, so splitting one out would invent a container that was never there
+			ContentKind kind = ReadContent(gi, out float content);
+			if (kind != ContentKind.Food) return false;
+
+			if (!TryGetBaseline(gi, kind, out Baseline? baseline) || baseline == null || baseline.UnitContent <= 0f)
+				return false;
+
+			string name = CommonUtilities.NormalizeName(gi.name) ?? string.Empty;
+			float share = Mathf.Clamp01(content / baseline.UnitContent);
+
+			GearItem? part = null;
+
+			try
+			{
+				part = gi.InstantiateStackable(1);
+			}
+			catch (Exception e)
+			{
+				ReportOnce($"meal-error:{name}", $"Meal split failed for {name}: {e.Message}");
+				return false;
+			}
+
+			if (part == null || part.m_StackableItem == null)
+			{
+				if (part != null) UnityEngine.Object.Destroy(part.gameObject);
+
+				ReportOnce($"meal-null:{name}", $"Meal split failed for {name}: the game returned no copy");
+				return false;
+			}
+
+			StackableItem partStack = part.m_StackableItem;
+
+			if (!AddedStackables.Contains(partStack)) AddedStackables.Register(partStack);
+
+			partStack.m_Units = 1;
+			SetPartialUnit(part, kind, baseline, share);
+
+			// The copy is built from the prefab, not from the stack, so without this the meal would eat a piece with
+			// the freshness of a brand new one while the stack it came out of may well be half rotten
+			try
+			{
+				part.m_CurrentHP = gi.m_CurrentHP;
+			}
+			catch (Exception e)
+			{
+				DebugLog.Write($"Meal split: {name} could not carry the condition over: {e.Message}");
+			}
+
+			stack.m_Units = units - 1;
+
+			// Both halves are read back before the meal starts. A meal that eats the wrong amount is worse than one
+			// that eats from the stack the old way, so the split is undone when the piece does not carry the amount
+			ReadContent(gi, out float kept);
+			ReadContent(part, out float partContent);
+
+			if (!Nearly(kept, content) || !Nearly(partContent, content))
+			{
+				Restore(gi, stack, kind, units, content, baseline);
+				UnityEngine.Object.Destroy(part.gameObject);
+
+				Main.Logger.Log($"Meal split: {name} would have eaten a piece holding {partContent:F2} instead of "
+					+ $"{content:F2}, so the split was undone - please report this with the log",
+					FlaggedLoggingLevel.Always);
+
+				return false;
+			}
+
+			s_Tracks[partStack.GetInstanceID()] = new Track { Gear = part, Units = 1, Content = partContent };
+
+			// The stack is recorded as seen so the next sweep does not read the meal's own split as a repair it missed
+			s_Tracks[stack.GetInstanceID()] = new Track { Gear = gi, Units = stack.m_Units, Content = kept };
+
+			PlaceInInventory(part, gi);
+
+			DebugLog.Write($"Meal split: {name} took one of {units} units for the meal ({reason}) "
+				+ $"[units={stack.m_Units} cal={partContent:F2}/{baseline.UnitContent:F2}]");
+
+			gi = part;
 			return true;
 		}
 
